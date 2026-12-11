@@ -1,0 +1,400 @@
+diff --git a/scripts/battle_impact_feedback.gd b/scripts/battle_impact_feedback.gd
+index 7d4a6e4..205defc 100644
+--- a/scripts/battle_impact_feedback.gd
++++ b/scripts/battle_impact_feedback.gd
+@@ -71,7 +71,11 @@ func hit(victim: AnimatedSprite2D, source: AnimatedSprite2D, at: Vector2, id: St
+     last_strength=strength
+     hit_count+=1
+     var dir: Vector2 = direction.normalized() if direction.length_squared()>.01 else Vector2.RIGHT
+-    _react(victim,hold,dir,4.0*power*weight,true)
++    var recoil_distance := 4.0 * power * weight
++    if id == "aria" and is_instance_valid(victim) and victim.get_parent() is FireForestMonster:
++        if (victim.get_parent() as FireForestMonster).monster_id == "fire_wolf":
++            recoil_distance += 12.0
++    _react(victim,hold,dir,recoil_distance,true)
+     # Freeze the attack pose only if it is still active; projectiles in flight are unaffected.
+     if is_instance_valid(source) and source.animation in [&"attack",&"skill",&"skill2"]:
+         _react(source,hold,Vector2.ZERO,0.0,false)
+diff --git a/scripts/battle_skill_fx.gd b/scripts/battle_skill_fx.gd
+index 0d970bb..8b6821f 100644
+--- a/scripts/battle_skill_fx.gd
++++ b/scripts/battle_skill_fx.gd
+@@ -181,6 +181,26 @@ func _debris(c: Vector2, t: float, r: float, amount: int, tint_color: Color, ear
+         else:
+             _burst(pt,theta,length,1.8,fade*.83,tint_color)
+ 
++func _draw_melee_area(t: float) -> void:
++    var expansion: float = 1.0 - pow(1.0 - minf(t / .52, 1.0), 2.0)
++    var fade: float = 1.0 - smoothstep(.30, 1.0, t)
++    var reach: float = lerpf(radius * .26, radius, expansion)
++    if hero_id == "aria":
++        var pivot := Vector2(0,-42)
++        var angle: float = -2.8 + expansion * 4.2
++        _energy_arc(pivot,reach,angle,PI * 1.48,19,.58,Color("ff652d"),fade)
++        _energy_arc(pivot,reach * .90,angle + .42,PI * 1.05,8,.58,Color("ffbb59"),fade)
++        _debris(pivot,t,radius * .65,12,tint)
++    else:
++        _paint_recovered("terra_floor",Vector2.ZERO,Vector2(reach*2,reach*1.16),fade*.62)
++        _ellipse(Vector2.ZERO,reach,reach*.58,Color(tint,fade*.82),3.5)
++        for i in range(9):
++            var angle: float = TAU * i / 9.0
++            var base := Vector2(cos(angle),sin(angle)*.58) * reach * .82
++            var h: float = (32 + 18 * (i % 3)) * sin(PI * minf(t / .90,1))
++            _paint_recovered("terra_shard" if i % 2 else "terra_shard_alt",base - Vector2(0,h*.5),Vector2(34,h+1),fade)
++        _debris(Vector2.ZERO,t,radius * .65,10,tint,true)
++
+ func _draw_recovered(t: float, _a: float) -> void:
+     var ultimate: bool = action == "skill2"
+     var punch: float = 1.0-smoothstep(.02,.28,t)
+@@ -188,6 +208,9 @@ func _draw_recovered(t: float, _a: float) -> void:
+     var r: float = radius
+     var center: Vector2 = Vector2.ZERO
+     var grow: float = 1.0-pow(1.0-t,3.0)
++    if kind == "area":
++        _draw_melee_area(t)
++        return
+     if hero_id == "aria":
+         # One short directional strike per target, no overlapping orbiting halos.
+         var cut: float = clampf(t/.23,0,1)
+diff --git a/scripts/character.gd b/scripts/character.gd
+index fa5db94..9ea7539 100644
+--- a/scripts/character.gd
++++ b/scripts/character.gd
+@@ -345,7 +345,7 @@ func _stand_still(action_name: String) -> bool:
+ # Shared melee: RUN TO TARGET -> STRIKE (single hit frame) -> RUN HOME.
+ # Shared ranged: CAST IN PLACE -> impact signal for projectile spawning.
+ # Terra shield skill uses cast in place, even though its basic attack is melee.
+-func perform_combat_action(target: Node2D, action_name: String, stand_off: float = 118.0) -> bool:
++func perform_combat_action(target: Node2D, action_name: String, stand_off: float = 118.0, area_ground: Vector2 = Vector2.INF) -> bool:
+     if is_combat_busy() or not is_instance_valid(target):
+         return false
+     if action_name not in ["attack", "skill", "skill2"]:
+@@ -370,6 +370,12 @@ func perform_combat_action(target: Node2D, action_name: String, stand_off: float
+         target.global_position.x - horizontal * stand_off,
+         target_foot_y - feet_adjustment
+     )
++    if area_ground.is_finite():
++        _facing_left = area_ground.x < _home_position.x
++        var facing: float = -1.0 if _facing_left else 1.0
++        # The weapon lands in the middle while the body stays visible beside it.
++        var reach := 124.0 if character_id == "aria" else 91.0
++        destination = area_ground - Vector2(facing * reach, feet_adjustment)
+     _combat_phase = "approaching"
+     _move_to(destination, _begin_strike)
+     return true
+diff --git a/scripts/hero_screen.gd b/scripts/hero_screen.gd
+index 453420f..981307b 100644
+--- a/scripts/hero_screen.gd
++++ b/scripts/hero_screen.gd
+@@ -7,7 +7,7 @@ const COMBAT = preload("res://scripts/party.gd")
+ const IDS: Array[String] = ["aria", "terra", "kael", "serena"]
+ const META: Dictionary = {
+     "aria": {"element":"불", "role":"검사 · 근거리", "tint":Color("ffae87"), "basic":"기본 공격", "basic_desc":"적 1명에게 기본 공격", "skill":"화염 검격", "skill_desc":"적 1명 공격 · 스킬 피해 계수 2.6배"},
+-    "terra": {"element":"대지", "role":"수호 기사 · 근거리", "tint":Color("f1d49c"), "basic":"대지 강타", "basic_desc":"최대 2명 공격 · 방어력 기반 피해", "skill":"수호의 방벽", "skill_desc":"아군 전체 최대 체력 12% 보호막"},
++    "terra": {"element":"대지", "role":"수호 기사 · 근거리", "tint":Color("f1d49c"), "basic":"대지 강타", "basic_desc":"적 전체 공격 · 방어력 기반 피해", "skill":"수호의 방벽", "skill_desc":"아군 전체 최대 체력 12% 보호막"},
+     "kael": {"element":"바람", "role":"궁수 · 원거리", "tint":Color("a1ebc3"), "basic":"기본 공격", "basic_desc":"적 1명에게 기본 공격", "skill":"바람 화살", "skill_desc":"생존한 모든 적 공격 · 스킬 계수 2.6배"},
+     "serena": {"element":"물", "role":"마법사 · 원거리", "tint":Color("a4cfff"), "basic":"기본 공격", "basic_desc":"적 1명에게 기본 공격", "skill":"연꽃 치유", "skill_desc":"체력 손실이 가장 큰 생존 아군 320 회복"}
+ }
+diff --git a/scripts/hero_skills.gd b/scripts/hero_skills.gd
+index 4afca7d..60235e6 100644
+--- a/scripts/hero_skills.gd
++++ b/scripts/hero_skills.gd
+@@ -2,7 +2,7 @@ extends RefCounted
+ 
+ const DATA: Dictionary = {
+     "aria": {"skill":{"name":"화염 검격","desc":"적 1명 · 공격력 기반 강력한 검격","kind":"single","power":2.6,"color":Color("ff8d43")}, "skill2":{"name":"홍련 폭참","desc":"생존한 모든 적 · 공격력 기반 광역 참격","kind":"all","power":1.45,"color":Color("ff5539")}},
+-    "terra": {"skill":{"name":"수호의 방벽","desc":"생존 아군 전체 · 최대 체력 12% 보호막","kind":"shield","power":0.12,"color":Color("ffe6a2")}, "skill2":{"name":"대지 강타","desc":"적 최대 2명 · 방어력 기반 충격파","kind":"two","power":1.3,"color":Color("e8c37c")}},
++    "terra": {"skill":{"name":"수호의 방벽","desc":"생존 아군 전체 · 최대 체력 12% 보호막","kind":"shield","power":0.12,"color":Color("ffe6a2")}, "skill2":{"name":"대지 강타","desc":"생존한 모든 적 · 방어력 기반 충격파","kind":"all","power":1.3,"color":Color("e8c37c")}},
+     "kael": {"skill":{"name":"바람 화살","desc":"생존한 모든 적 · 바람 화살 발사","kind":"all","power":2.6,"color":Color("a8f9be")}, "skill2":{"name":"질풍 관통사격","desc":"적 1명 · 강력한 집중 관통 화살","kind":"single","power":2.8,"color":Color("71ecd6")}},
+     "serena": {"skill":{"name":"연꽃 치유","desc":"체력 손실이 가장 큰 생존 아군 320 회복","kind":"heal","power":320.0,"color":Color("85eada")}, "skill2":{"name":"빙결 파동","desc":"생존한 모든 적 · 물의 파동으로 공격","kind":"all","power":1.6,"color":Color("86caff")}}
+ }
+diff --git a/scripts/party.gd b/scripts/party.gd
+index 458d7ac..66c6aef 100644
+--- a/scripts/party.gd
++++ b/scripts/party.gd
+@@ -133,6 +133,8 @@ var hero_gauges: Dictionary = {}
+ var hero_faces: Dictionary = {}
+ var active_actor: String = ""
+ var active_action: String = ""
++var incoming_target: String = ""
++var show_attack_targets: bool = false
+ var active_target: TrainingDummy
+ var active_animation_done: bool = false
+ var flying: int = 0
+@@ -269,10 +271,17 @@ func _process(_delta: float) -> void:
+         if label != null:
+             label.position = foot + Vector2(-76, -200 if id == "serena" else -186)
+             label.visible = int(hero_hp[id]) > 0 and not actor.is_combat_busy() and not travel_active
++    var selected := _alive_target() if not busy and not auto_enabled else null
++    var kind := ""
++    if show_attack_targets:
++        kind = String(SKILLS.get_skill(active_actor,active_action).get("kind","single"))
+     for i in range(enemies.size()):
+         var monster: FireForestMonster = enemies[i] as FireForestMonster
+         if not is_instance_valid(monster) or i >= enemy_hp_bars.size():
+             continue
++        var targeted := kind == "all" or (kind == "single" and monster == active_target)
++        var show_marker := hud_visible and not battle_ended and not phase_changing and not travel_active and monster.health > 0
++        monster.set_target_marker(show_marker and (targeted or monster == selected), targeted)
+         var foot: Vector2 = monster.battle_ground_point()
+         monster.z_index = 36 if cinematic_active and cinematic_targets.has(monster) else int(foot.y / 25.0)
+         var bar: ProgressBar = enemy_hp_bars[i]
+@@ -629,7 +638,7 @@ func _sync_battle_hud() -> void:
+         return
+     turn_counter.text = "%02d" % total_turns
+     phase_text.text = "WAVE  %d / %d" % [phase_index+1,STAGE_WAVES.size()]
+-    var state_key: String = "%s|%s|%s|%s|%s|%s|%s|%s|%s" % [phase_index,phase_changing,travel_active,battle_ended,auto_enabled,busy,active_actor,active_action,hud_visible]
++    var state_key: String = "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [phase_index,phase_changing,travel_active,battle_ended,auto_enabled,busy,active_actor,active_action,hud_visible,action_settling,incoming_target]
+     var boss: FireForestMonster = null
+     for enemy in enemies:
+         if is_instance_valid(enemy) and enemy is FireForestMonster and (enemy as FireForestMonster).monster_id == "fire_wolf" and enemy.health > 0:
+@@ -651,13 +660,14 @@ func _sync_battle_hud() -> void:
+     if is_instance_valid(auto_art):
+         auto_art.texture = load(PRESENTATION_ART+("auto_on.png" if auto_enabled else "auto_off.png")) as Texture2D
+     for id in actor_cards.keys():
+-        var active: bool = busy and active_actor == id
++        var active: bool = busy and not action_settling and not battle_ended and active_actor == id
+         var col: Color = hero_elements[id]
+         var card: Panel = actor_cards[id]
+         card.add_theme_stylebox_override("panel",StyleBoxEmpty.new())
+         var marker: ColorRect = card.get_node("ActiveIndicator") as ColorRect
+-        marker.visible = active
+-        marker.color = col
++        marker.visible = active or id == incoming_target
++        marker.color = Color("ff8d6b") if id == incoming_target else col
++        card.find_child("IncomingRim",true,false).visible = id == incoming_target
+         var glow: TextureRect = card.find_child("ActionGlow",true,false) as TextureRect
+         if glow != null:
+             glow.visible = active
+@@ -668,7 +678,7 @@ func _sync_battle_hud() -> void:
+         for j in range(2):
+             var btn: Button = hero_skill_buttons[id][j]
+             btn.disabled = not available
+-            btn.modulate = Color.WHITE if alive else Color(.43,.43,.48,.86)
++            btn.modulate = Color.WHITE if available else (Color(.65,.65,.68) if alive else Color(.35,.35,.38))
+             if active and active_action == ("skill" if j == 0 else "skill2"):
+                 btn.modulate = Color(1.3,1.22,.88,1)
+         (hero_card_names[id] as Label).add_theme_color_override("font_color",col if active else WHITE)
+@@ -837,8 +847,14 @@ func _battle_skill_button(parent: Control, id: String, action_name: String, at:
+     btn.size = Vector2(72,72)
+     btn.focus_mode = Control.FOCUS_NONE
+     btn.tooltip_text = String(SKILLS.get_skill(id,action_name)["name"])
+-    btn.add_theme_stylebox_override("normal",StyleBoxEmpty.new())
+-    btn.add_theme_stylebox_override("hover",StyleBoxEmpty.new())
++    var rim := StyleBoxFlat.new()
++    rim.draw_center = false
++    rim.border_color = Color("ffdd9b")
++    rim.set_border_width_all(3)
++    rim.set_corner_radius_all(36)
++    rim.set_expand_margin_all(2)
++    btn.add_theme_stylebox_override("normal",rim)
++    btn.add_theme_stylebox_override("hover",rim)
+     btn.add_theme_stylebox_override("pressed",StyleBoxEmpty.new())
+     btn.add_theme_stylebox_override("disabled",StyleBoxEmpty.new())
+     parent.add_child(btn)
+@@ -884,6 +900,18 @@ func _build_controls() -> void:
+         var glow := UI.image(portrait_frame,PRESENTATION_ART+"active_"+id+".png",Vector2(-5,-5),Vector2(120,120))
+         glow.name = "ActionGlow"
+         glow.hide()
++        var incoming_rim := Panel.new()
++        incoming_rim.name = "IncomingRim"
++        incoming_rim.mouse_filter = Control.MOUSE_FILTER_IGNORE
++        incoming_rim.size = portrait_frame.size
++        var warning := StyleBoxFlat.new()
++        warning.draw_center = false
++        warning.border_color = Color("ff9870")
++        warning.set_border_width_all(5)
++        warning.set_corner_radius_all(55)
++        incoming_rim.add_theme_stylebox_override("panel",warning)
++        portrait_frame.add_child(incoming_rim)
++        incoming_rim.hide()
+         hero_faces[id] = icon
+         var portrait_btn := Button.new()
+         portrait_btn.position = portrait_frame.position
+@@ -1001,6 +1029,15 @@ func _alive_target() -> TrainingDummy:
+             return unit
+     return null
+ 
++func _area_ground_center() -> Vector2:
++    var sum := Vector2.ZERO
++    var count: int = 0
++    for monster: FireForestMonster in enemies:
++        if monster.health > 0:
++            sum += monster.battle_ground_point()
++            count += 1
++    return sum / count if count > 0 else Vector2.INF
++
+ func _start_action(id: String, action_name: String) -> void:
+     if battle_ended or phase_changing or busy or int(hero_hp[id]) <= 0:
+         return
+@@ -1011,6 +1048,7 @@ func _start_action(id: String, action_name: String) -> void:
+     if action_name == "earth":
+         action_name = "skill2"
+     busy = true
++    show_attack_targets = true
+     pending_effects = 0
+     action_settling = false
+     total_turns += 1
+@@ -1022,8 +1060,15 @@ func _start_action(id: String, action_name: String) -> void:
+     flying = 0
+     active_animation_done = false
+     var animation_name: String = action_name
+-    var started: bool = actor.perform_combat_action(target, animation_name, 138.0)
++    var area_ground := Vector2.INF
++    if action_name == "skill2" and actor.combat_style == "melee" and SKILLS.get_skill(id,action_name)["kind"] == "all":
++        area_ground = _area_ground_center()
++    var stand_off := 138.0
++    if id == "aria" and target is FireForestMonster and target.monster_id == "fire_wolf":
++        stand_off = 175.0
++    var started: bool = actor.perform_combat_action(target, animation_name, stand_off, area_ground)
+     if not started:
++        show_attack_targets = false
+         busy = false
+         _set_log("모션 실행 실패")
+         return
+@@ -1045,6 +1090,7 @@ func _actor_swing(action_name: String, id: String) -> void:
+ func _actor_impact(_action_name: String, id: String) -> void:
+     if not busy or active_actor != id or battle_ended:
+         return
++    show_attack_targets = false
+     var definition: Dictionary = SKILLS.get_skill(id,active_action)
+     var kind: String = String(definition.get("kind","single"))
+     if kind == "heal":
+@@ -1062,6 +1108,17 @@ func _actor_impact(_action_name: String, id: String) -> void:
+                     break
+     elif is_instance_valid(active_target) and active_target.health > 0:
+         victims.append(active_target)
++    if active_action == "skill2" and kind == "all" and HERO_STATS[id]["style"] == "melee" and not victims.is_empty():
++        var center: Vector2 = _area_ground_center()
++        var reach: float = 94.0
++        for victim: FireForestMonster in victims:
++            var offset: Vector2 = victim.battle_ground_point() - center
++            # Project the ground footprint into the battle camera's perspective.
++            reach = maxf(reach, Vector2(offset.x, offset.y / 0.58).length() + 30.0)
++        _spawn_skill_fx(id,"area",center,definition["color"],0.64,reach,active_action)
++        for victim in victims:
++            _damage_enemy(victim,id,active_action)
++        return
+     if not victims.is_empty() and String(HERO_STATS[id]["style"]) == "ranged":
+         impact_feedback.sound(id+"_"+active_action+"_release" if active_action in ["skill","skill2"] else ("bow_release" if id == "kael" else "magic_release"))
+     for target in victims:
+@@ -1118,6 +1175,8 @@ func _damage_enemy(target: TrainingDummy, id: String, action_name: String, proje
+     var caster: GameCharacter = heroes[id]
+     var contact: Vector2 = projectile.global_position if is_instance_valid(projectile) else target.global_position
+     var direction: Vector2 = Vector2.from_angle(projectile.rotation) if is_instance_valid(projectile) else target.global_position-caster.global_position
++    if id == "aria" and (target as FireForestMonster).monster_id == "fire_wolf":
++        contact.x -= signf(direction.x) * 92.0 * target.scale.x
+     impact_feedback.hit((target as FireForestMonster).sprite,caster.sprite,contact,id,action_name,direction)
+     total_damage_dealt += actual
+     _float_number(target.global_position + Vector2(0, -69), "-%d" % actual, Color("ffbb82"))
+@@ -1366,6 +1425,8 @@ func _reset_battle() -> void:
+         bar.hide()
+     busy = false
+     flying = 0
++    incoming_target = ""
++    show_attack_targets = false
+     active_actor = ""
+     active_action = ""
+     active_animation_done = false
+@@ -1615,6 +1676,12 @@ func _enemy_retaliate() -> void:
+     var chosen_action: String = "skill" if enemy.monster_id == "fire_wolf" and enemy_attacks % 3 == 0 else "attack"
+     var generation: int = battle_generation
+     var home: Vector2 = enemy.position
++    incoming_target = target_id
++    if chosen_action == "skill":
++        enemy.play_windup()
++        await get_tree().create_timer(FireForestMonster.WINDUP_TIME).timeout
++        if generation != battle_generation or battle_ended or not is_instance_valid(enemy):
++            return
+     if chosen_action == "attack" or chosen_action == "skill":
+         enemy.play_move(false)
+         var destination: Vector2 = _monster_attack_destination(enemy, target_id)
+@@ -1633,6 +1700,7 @@ func _enemy_retaliate() -> void:
+         return
+     var damage: int = enemy.atk * (2 if chosen_action == "skill" else 1)
+     _hurt_hero(target_id, damage, enemy, chosen_action)
++    incoming_target = ""
+     while generation == battle_generation and not battle_ended and is_instance_valid(enemy) and enemy.sprite.is_playing():
+         await get_tree().process_frame
+     if generation != battle_generation or battle_ended or not is_instance_valid(enemy):
+@@ -1657,6 +1725,8 @@ func _enemy_retaliate() -> void:
+         await get_tree().process_frame
+     if generation != battle_generation or battle_ended:
+         return
++    incoming_target = ""
++    show_attack_targets = false
+     active_actor = ""
+     active_action = ""
+     action_settling = false
+@@ -1913,6 +1983,8 @@ func _finish_battle(victory: bool) -> void:
+     if battle_ended:
+         return
+     battle_ended = true
++    incoming_target = ""
++    show_attack_targets = false
+     impact_feedback.reset()
+     _end_skill_cinematic(true)
+     _stop_phase_travel(false)
+@@ -2053,6 +2125,8 @@ func _begin_skill_cinematic() -> void:
+     var focus: Vector2 = Vector2(800,450)
+     if is_instance_valid(active_target) and heroes.has(active_actor):
+         focus = ((heroes[active_actor] as GameCharacter).global_position+active_target.global_position)*.5
++    if heroes[active_actor].combat_style == "melee" and kind == "all":
++        focus = _area_ground_center() - Vector2(0,70)
+     if is_instance_valid(impact_feedback):
+         impact_feedback.frame_focus(focus,1.065,.18)
+     cinematic_tween = create_tween()
+diff --git a/scripts/stage11_monster.gd b/scripts/stage11_monster.gd
+index 1cf42b1..1e91574 100644
+--- a/scripts/stage11_monster.gd
++++ b/scripts/stage11_monster.gd
+@@ -21,9 +21,33 @@ var is_dead: bool = false
+ var is_acting: bool = false
+ var sprite: AnimatedSprite2D
+ 
++const WINDUP_TIME := 0.48
++var marker_visible := false
++var marker_attacking := false
++
++func set_target_marker(enabled: bool, attacking: bool) -> void:
++    if enabled == marker_visible and attacking == marker_attacking:
++        return
++    marker_visible = enabled
++    marker_attacking = attacking
++    queue_redraw()
++
+ func _draw() -> void:
+-    # The previous dummy's procedural drawing is intentionally disabled.
+-    pass
++    if not marker_visible:
++        return
++    var foot := to_local(battle_ground_point())
++    var radius := 181.0 if monster_id == "fire_wolf" else 167.0
++    var ink := Color("ffc765") if marker_attacking else Color("adeff3")
++    for side in [-1.0, 1.0]:
++        var tip := foot + Vector2(side * radius, -5)
++        var outer := Vector2(side * 24, 0)
++        var points := PackedVector2Array([tip+outer+Vector2(0,-17),tip,tip+outer+Vector2(0,17)])
++        draw_polyline(points,Color("382321"),12.0,true)
++        draw_polyline(points,ink,6.0,true)
++
++func play_windup() -> void:
++    is_acting = true
++    _play_anchored("windup")
+ 
+ func _ready() -> void:
+     sprite = AnimatedSprite2D.new()
+@@ -45,6 +69,13 @@ func _ready() -> void:
+                 push_error("Stage1-1 monster sprite missing: " + path)
+                 continue
+             frames.add_frame(action, texture)
++    if monster_id == "fire_wolf":
++        frames.add_animation("windup")
++        frames.set_animation_loop("windup",false)
++        frames.set_animation_speed("windup",1.0/WINDUP_TIME)
++        frames.add_frame("windup",frames.get_frame_texture("attack",0),.42)
++        frames.add_frame("windup",frames.get_frame_texture("skill",0),.22)
++        frames.add_frame("windup",frames.get_frame_texture("skill",1),.36)
+     sprite.sprite_frames = frames
+     sprite.animation_finished.connect(_on_animation_finished)
+     _play_anchored("idle")
